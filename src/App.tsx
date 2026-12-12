@@ -122,7 +122,16 @@ export default function App() {
               setAccessToken(token);
               setActor(me.user);
               setCourses(me.courses);
-              setRoute(me.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
+              const hash = window.location.hash.replace(/^#/, '');
+              if (hash.startsWith('assignment=') && me.user.role === 'student') {
+                setSelectedAssignmentId(hash.slice('assignment='.length));
+                setRoute('student_assignments');
+              } else if (hash.startsWith('submission=') && me.user.role === 'reviewer') {
+                setSelectedSubmissionId(hash.slice('submission='.length));
+                setRoute('reviewer_queue');
+              } else {
+                setRoute(me.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
+              }
               void refreshRoleData(me.user, ctx);
               return;
             } catch (meErr) {
