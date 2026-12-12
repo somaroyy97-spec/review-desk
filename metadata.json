@@ -1,0 +1,6 @@
+{
+  "name": "Review Desk",
+  "description": "Lab submission and feedback portal by Soma Roy with versioned coursework uploads, automated similarity checking, and real-time collaborative reviewing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

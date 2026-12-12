@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+:root {
+  --rd-ink: #0B1210;
+  --rd-ink-secondary: #43524C;
+  --rd-ink-muted: #65756F;
+  --rd-surface: #FFFFFF;
+  --rd-surface-subtle: #F7FAF8;
+  --rd-mint-wash: #E8F7EF;
+  --rd-mint-select: #E4F5EC;
+  --rd-mint-border: #B8E3CD;
+  --rd-mint-ink: #115E3C;
+  --rd-divider: #E3EBE7;
+  --rd-amber-bg: #FEF6E4;
+  --rd-amber-border: #F2D28B;
+  --rd-amber-ink: #9A5004;
+}
+
+@layer base {
+  html {
+    font-family: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--rd-ink);
+    background-color: #FFFFFF;
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  code, pre, .font-mono {
+    font-family: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  :focus-visible {
+    outline: 2px solid #18794E;
+    outline-offset: 2px;
+  }
+}
+
+.rd-landing-canvas {
+  background: linear-gradient(180deg, #E7F7EE 0%, #F3FBF7 34%, #FFFFFF 70%);
+}
+
+.rd-app-canvas {
+  background: linear-gradient(180deg, #F4FBF7 0%, #FFFFFF 220px);
+}
+
+/* Floating liquid-glass capsule navbar with solid opaque fallback */
+.rd-glass-capsule {
+  position: relative;
+  overflow: hidden;
+  background-color: #FFFFFF;
+  border: 1px solid rgba(11, 18, 16, 0.1);
+  box-shadow:
+    0 1px 2px rgba(11, 18, 16, 0.04),
+    0 12px 32px -12px rgba(11, 18, 16, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.rd-glass-capsule::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(255, 255, 255, 0.12) 48%,
+    rgba(220, 245, 232, 0.14) 100%
+  );
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(17, 94, 60, 0.09);
+}
+
+.rd-glass-capsule > * {
+  position: relative;
+  z-index: 1;
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .rd-glass-capsule {
+    background: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.78) 0%,
+      rgba(235, 249, 242, 0.66) 52%,
+      rgba(255, 255, 255, 0.82) 100%
+    );
+    border-color: rgba(17, 94, 60, 0.16);
+    backdrop-filter: blur(24px) saturate(200%) brightness(1.03);
+    -webkit-backdrop-filter: blur(24px) saturate(200%) brightness(1.03);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.72) inset,
+      0 14px 34px -10px rgba(11, 18, 16, 0.18),
+      0 4px 14px -4px rgba(17, 94, 60, 0.12),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.98),
+      inset 0 -1px 0 rgba(17, 94, 60, 0.1);
+  }
+}
+
+/* Tactile glass pill button for mobile hamburger menu inside capsule */
+.rd-glass-trigger {
+  background: rgba(255, 255, 255, 0.74);
+  border: 1px solid rgba(17, 94, 60, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 2px 6px rgba(11, 18, 16, 0.06);
+}
+
+.rd-glass-trigger:hover {
+  background: rgba(232, 247, 239, 0.92);
+  border-color: rgba(24, 121, 78, 0.28);
+}
+
+.rd-safe-top {
+  top: max(12px, env(safe-area-inset-top));
+}
+
+.rd-safe-bottom {
+  bottom: max(14px, env(safe-area-inset-bottom));
+}
+
+.rd-safe-x {
+  padding-left: max(12px, env(safe-area-inset-left));
+  padding-right: max(12px, env(safe-area-inset-right));
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
