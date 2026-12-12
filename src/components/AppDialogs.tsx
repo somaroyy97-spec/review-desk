@@ -1,13 +1,18 @@
 import { useState } from 'react';
 import { AlertCircle, CheckCircle2, Share, Smartphone } from 'lucide-react';
 import { Button, Dialog, DialogContent } from './ui/primitives';
-import { supabaseClient } from '../lib/supabaseClient';
+import { loginWithPasswordApi, requestPasswordResetApi } from '../lib/apiClient';
+import type { Course, UserProfile } from '../types/reviewDesk';
 
 interface SignInDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   supabaseConfigured: boolean;
-  onSupabaseSignedIn: () => Promise<void>;
+  onSupabaseSignedIn: (session: {
+    user: UserProfile;
+    courses: Course[];
+    realtimeToken?: string;
+  }) => Promise<void>;
   onExploreDemo: () => void;
 }
 
@@ -20,26 +25,24 @@ export function SignInDialog({
 }: SignInDialogProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [resetMode, setResetMode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supabaseClient) {
-      setError('Supabase browser client keys are not configured in this build.');
-      return;
-    }
     setError(null);
+    setNotice(null);
     setSubmitting(true);
     try {
-      const { error: signErr } = await supabaseClient.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (signErr) {
-        setError(signErr.message);
+      if (resetMode) {
+        const res = await requestPasswordResetApi(email.trim());
+        setNotice(res.message);
       } else {
-        await onSupabaseSignedIn();
+        const session = await loginWithPasswordApi(email.trim(), password);
+        setPassword('');
+        await onSupabaseSignedIn(session);
         onOpenChange(false);
       }
     } catch (err) {
@@ -76,20 +79,43 @@ export function SignInDialog({
                 className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#CFDCD5] bg-white px-3.5 text-sm text-[#0B1210] focus:border-[#18794E] focus:outline-none"
               />
             </div>
-            <div>
-              <label htmlFor="signin-password" className="block text-xs font-medium text-[#2A3832]">
-                Password
-              </label>
-              <input
-                id="signin-password"
-                type="password"
-                required
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#CFDCD5] bg-white px-3.5 text-sm text-[#0B1210] focus:border-[#18794E] focus:outline-none"
-              />
+            {!resetMode && (
+              <div>
+                <label htmlFor="signin-password" className="block text-xs font-medium text-[#2A3832]">
+                  Password
+                </label>
+                <input
+                  id="signin-password"
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#CFDCD5] bg-white px-3.5 text-sm text-[#0B1210] focus:border-[#18794E] focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setResetMode((prev) => !prev);
+                  setError(null);
+                  setNotice(null);
+                }}
+                className="text-xs font-medium text-[#115E3C] hover:underline cursor-pointer"
+              >
+                {resetMode ? 'Back to password sign-in' : 'Forgot password?'}
+              </button>
             </div>
+
+            {notice && (
+              <div role="status" className="flex items-start gap-2 rounded-xl border border-[#B8E3CD] bg-[#EBF8F1] px-3.5 py-2.5 text-xs text-[#115E3C]">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{notice}</span>
+              </div>
+            )}
 
             {error && (
               <div role="alert" className="flex items-start gap-2 rounded-xl border border-[#F2C6C6] bg-[#FFF5F5] px-3.5 py-2.5 text-xs text-[#9B1C1C]">
@@ -100,7 +126,13 @@ export function SignInDialog({
 
             <div className="flex flex-col gap-2 pt-1">
               <Button type="submit" variant="primary" size="md" className="w-full" disabled={submitting}>
-                {submitting ? 'Signing in…' : 'Sign in'}
+                {submitting
+                  ? resetMode
+                    ? 'Sending reset link…'
+                    : 'Signing in…'
+                  : resetMode
+                    ? 'Send password reset link'
+                    : 'Sign in'}
               </Button>
               <Button
                 type="button"

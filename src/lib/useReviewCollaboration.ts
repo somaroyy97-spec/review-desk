@@ -6,6 +6,7 @@ import type { CollaboratorPresence, DraftSyncPayload, SimilarityReport, UserProf
 
 interface UseReviewCollaborationOptions {
   mode: AppMode;
+  wsEnabled?: boolean;
   actor: UserProfile | null;
   submissionId: string | null;
   versionId: string | null;
@@ -18,6 +19,7 @@ const PRESENCE_PALETTE = ['#18794E', '#0F766E', '#B45309', '#1D4ED8'];
 
 export function useReviewCollaboration({
   mode,
+  wsEnabled = true,
   actor,
   submissionId,
   versionId,
@@ -129,7 +131,13 @@ export function useReviewCollaboration({
       };
     }
 
-    // Path B: Real WebSocket Server on Port 3000 (Demo Sandbox Multi-Reviewer Realtime)
+    // Path B: Real WebSocket Server on Port 3000 (Local Demo Sandbox Multi-Reviewer Realtime)
+    if (!wsEnabled) {
+      setParticipants([]);
+      setConnectionState('connected');
+      return;
+    }
+
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -210,7 +218,7 @@ export function useReviewCollaboration({
         }
       }
     };
-  }, [mode, actor?.id, actor?.fullName, actor?.initials, actor?.role, roomId, submissionId, versionId]);
+  }, [mode, wsEnabled, actor?.id, actor?.fullName, actor?.initials, actor?.role, roomId, submissionId, versionId]);
 
   const setActivity = useCallback(
     (activity: 'viewing' | 'drafting') => {

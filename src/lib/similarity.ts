@@ -236,17 +236,62 @@ export function extractTextFromPdfBuffer(buffer: Uint8Array): string {
     .join(' ');
 }
 
+const MAX_ZIP_ENTRIES = 200;
+const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
+
+function isSafeArchiveEntryPath(entryPath: string): boolean {
+  if (!entryPath || entryPath.length > 260) return false;
+  if (entryPath.startsWith('/') || entryPath.startsWith('\\') || entryPath.includes('\0')) return false;
+  const segments = entryPath.split(/[/\\]+/);
+  return !segments.some((seg) => seg === '..' || seg === '.');
+}
+
 export function inspectAndExtractZip(buffer: Uint8Array): {
   entries: ZipEntrySummary[];
   documents: TextDocumentChunk[];
+  rejectedReason?: string;
 } {
   try {
-    const unzipped = unzipSync(buffer);
+    let totalBytes = 0;
+    let entryCount = 0;
+    let limitExceededReason: string | undefined;
+
+    const unzipped = unzipSync(buffer, {
+      filter(file) {
+        if (file.name.endsWith('/') || file.name.startsWith('__MACOSX/')) return false;
+        if (!isSafeArchiveEntryPath(file.name)) {
+          limitExceededReason = 'Archive contains unsafe traversal path.';
+          return false;
+        }
+        entryCount += 1;
+        if (entryCount > MAX_ZIP_ENTRIES) {
+          limitExceededReason = `Archive exceeds maximum of ${MAX_ZIP_ENTRIES} entries.`;
+          return false;
+        }
+        if (file.originalSize > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES) {
+          limitExceededReason = `Archive entry exceeds ${MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES} bytes limit.`;
+          return false;
+        }
+        totalBytes += file.originalSize;
+        if (totalBytes > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+          limitExceededReason = `Archive uncompressed total exceeds ${MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} bytes limit.`;
+          return false;
+        }
+        return true;
+      },
+    });
+
+    if (limitExceededReason) {
+      return { entries: [], documents: [], rejectedReason: limitExceededReason };
+    }
+
     const entries: ZipEntrySummary[] = [];
     const documents: TextDocumentChunk[] = [];
 
     for (const [entryPath, data] of Object.entries(unzipped)) {
       if (entryPath.endsWith('/') || entryPath.startsWith('__MACOSX/')) continue;
+      if (!isSafeArchiveEntryPath(entryPath)) continue;
       const ext = entryPath.split('.').pop()?.toLowerCase() ?? '';
       const isText = TEXT_EXTENSIONS.has(ext) && data.length <= 250_000;
       entries.push({

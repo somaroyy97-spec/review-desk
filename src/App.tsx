@@ -14,6 +14,7 @@ import {
   fetchReviewerAssignments,
   fetchReviewQueue,
   fetchStudentAssignments,
+  logoutApi,
   type AppMode,
   type AuthRequestContext,
 } from './lib/apiClient';
@@ -34,6 +35,7 @@ export default function App() {
   const [route, setRoute] = useState<ActiveRoute>('landing');
 
   const [supabaseConfigured, setSupabaseConfigured] = useState(false);
+  const [wsEnabled, setWsEnabled] = useState(true);
   const [mode, setMode] = useState<AppMode>('demo');
   const [actor, setActor] = useState<UserProfile | null>(null);
   const [accessToken, setAccessToken] = useState<string | undefined>(undefined);
@@ -102,40 +104,40 @@ export default function App() {
         const cfg = await fetchAppConfig();
         if (!active) return;
         setSupabaseConfigured(cfg.supabaseConfigured);
+        setWsEnabled(cfg.wsEnabled ?? true);
         setDemoUsers(cfg.demoUsers);
         setCourses(cfg.demoCourses);
         setLandingPreview(cfg.landingPreview);
 
-        // Check real Supabase session first if configured
-        if (cfg.supabaseConfigured && supabaseClient) {
-          const { data, error: sessErr } = await supabaseClient.auth.getSession();
-          if (sessErr && navigator.onLine) {
-            setDataError(sessErr.message);
-          }
-          const token = data.session?.access_token;
-          if (token && active) {
-            const ctx: AuthRequestContext = { mode: 'supabase', accessToken: token };
-            try {
-              const me = await fetchMe(ctx);
-              if (!active) return;
-              setMode('supabase');
-              setAccessToken(token);
-              setActor(me.user);
-              setCourses(me.courses);
-              const hash = window.location.hash.replace(/^#/, '');
-              if (hash.startsWith('assignment=') && me.user.role === 'student') {
-                setSelectedAssignmentId(hash.slice('assignment='.length));
-                setRoute('student_assignments');
-              } else if (hash.startsWith('submission=') && me.user.role === 'reviewer') {
-                setSelectedSubmissionId(hash.slice('submission='.length));
-                setRoute('reviewer_queue');
-              } else {
-                setRoute(me.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
-              }
-              void refreshRoleData(me.user, ctx);
-              return;
-            } catch (meErr) {
-              if (!active) return;
+        // Check real HttpOnly-cookie Supabase session first if configured (no tokens in localStorage)
+        if (cfg.supabaseConfigured) {
+          const ctx: AuthRequestContext = { mode: 'supabase' };
+          try {
+            const me = await fetchMe(ctx);
+            if (!active) return;
+            if (me.realtimeToken && supabaseClient) {
+              supabaseClient.realtime.setAuth(me.realtimeToken);
+            }
+            setMode('supabase');
+            setAccessToken(undefined);
+            setActor(me.user);
+            setCourses(me.courses);
+            const hash = window.location.hash.replace(/^#/, '');
+            if (hash.startsWith('assignment=') && me.user.role === 'student') {
+              setSelectedAssignmentId(hash.slice('assignment='.length));
+              setRoute('student_assignments');
+            } else if (hash.startsWith('submission=') && me.user.role === 'reviewer') {
+              setSelectedSubmissionId(hash.slice('submission='.length));
+              setRoute('reviewer_queue');
+            } else {
+              setRoute(me.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
+            }
+            void refreshRoleData(me.user, ctx);
+            return;
+          } catch (meErr) {
+            const status = (meErr as { status?: number })?.status;
+            // 401 simply means visitor has not signed in yet
+            if (status !== 401 && active && navigator.onLine) {
               setDataError(meErr instanceof Error ? meErr.message : 'Unable to connect to Supabase session.');
             }
           }
@@ -236,42 +238,52 @@ export default function App() {
     void enterDemoAs(defaultStudent);
   };
 
-  const handleSupabaseSignedIn = async (): Promise<void> => {
-    if (!supabaseClient) {
-      throw new Error('Supabase client is not initialized.');
-    }
-    const { data, error: sessErr } = await supabaseClient.auth.getSession();
-    if (sessErr) throw new Error(sessErr.message);
-    const token = data.session?.access_token;
-    if (!token) {
-      throw new Error('Supabase session could not be established.');
-    }
+  const handleSupabaseSignedIn = async (session: {
+    user: UserProfile;
+    courses: Course[];
+    realtimeToken?: string;
+  }): Promise<void> => {
     window.sessionStorage.removeItem(DEMO_STORAGE_KEY);
-    const ctx: AuthRequestContext = { mode: 'supabase', accessToken: token };
-    const me = await fetchMe(ctx);
+    if (session.realtimeToken && supabaseClient) {
+      supabaseClient.realtime.setAuth(session.realtimeToken);
+    }
+    const ctx: AuthRequestContext = { mode: 'supabase' };
     setDataError(null);
     setMode('supabase');
-    setAccessToken(token);
-    setActor(me.user);
-    setCourses(me.courses);
+    setAccessToken(undefined);
+    setActor(session.user);
+    setCourses(session.courses);
     setSelectedAssignmentId(null);
     setSelectedSubmissionId(null);
-    setRoute(me.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
-    await refreshRoleData(me.user, ctx);
+    setRoute(session.user.role === 'reviewer' ? 'reviewer_queue' : 'student_assignments');
+    await refreshRoleData(session.user, ctx);
   };
 
   const handleSignOut = async () => {
-    if (mode === 'supabase' && supabaseClient) {
-      await supabaseClient.auth.signOut();
+    if (mode === 'supabase') {
+      await logoutApi();
+      if (supabaseClient) {
+        await supabaseClient.auth.signOut().catch(() => {});
+      }
     }
     window.sessionStorage.removeItem(DEMO_STORAGE_KEY);
+    if ('caches' in window) {
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(keys.filter((k) => !k.startsWith('workbox-precache')).map((k) => caches.delete(k)))
+        )
+        .catch(() => {});
+    }
     window.history.replaceState(null, '', '/');
     setActor(null);
     setAccessToken(undefined);
+    setStudentItems([]);
+    setReviewerAssignments([]);
+    setReviewQueue([]);
     setSelectedAssignmentId(null);
     setSelectedSubmissionId(null);
     setRoute('landing');
-    // Refresh landing preview so it stays up to date
     fetchAppConfig()
       .then((cfg) => setLandingPreview(cfg.landingPreview))
       .catch(() => {});
@@ -457,6 +469,7 @@ export default function App() {
                 view={route === 'reviewer_assignments' ? 'reviewer_assignments' : 'reviewer_queue'}
                 actor={actor}
                 mode={mode}
+                wsEnabled={wsEnabled}
                 courses={courses}
                 assignments={reviewerAssignments}
                 queueItems={reviewQueue}

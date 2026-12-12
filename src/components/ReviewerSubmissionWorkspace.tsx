@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -40,13 +40,13 @@ import type {
   UserProfile,
 } from '../types/reviewDesk';
 
-// Lazy-load PDF preview strictly when a PDF submission is opened
-const LazyPdfPreview = lazy(() => import('./LazyPdfPreview'));
+import LazyPdfPreview from './LazyPdfPreview';
 
 interface ReviewerSubmissionWorkspaceProps {
   submissionId: string;
   actor: UserProfile;
   mode: AppMode;
+  wsEnabled?: boolean;
   authCtx: AuthRequestContext;
   isOnline: boolean;
   onBackToQueue: () => void;
@@ -58,6 +58,7 @@ export function ReviewerSubmissionWorkspace({
   submissionId,
   actor,
   mode,
+  wsEnabled = true,
   authCtx,
   isOnline,
   onBackToQueue,
@@ -195,6 +196,7 @@ export function ReviewerSubmissionWorkspace({
 
   const { otherCollaborators, connectionState, setActivity, broadcastDraft } = useReviewCollaboration({
     mode,
+    wsEnabled,
     actor,
     submissionId,
     versionId: activeVersion?.id ?? null,
@@ -525,19 +527,11 @@ export function ReviewerSubmissionWorkspace({
 
             <TabsContent value="file" className="mt-4 focus-visible:outline-none">
               {activeVersion.fileExt === 'pdf' ? (
-                <Suspense
-                  fallback={
-                    <div className="min-h-[420px] rounded-xl border border-[#E2EAE6] bg-[#F8FBF9] flex items-center justify-center text-sm text-[#54645D]">
-                      Loading PDF viewer…
-                    </div>
-                  }
-                >
-                  <LazyPdfPreview
-                    version={activeVersion}
-                    authCtx={authCtx}
-                    onDownload={() => void handleDownloadActiveFile()}
-                  />
-                </Suspense>
+                <LazyPdfPreview
+                  version={activeVersion}
+                  authCtx={authCtx}
+                  onDownload={() => void handleDownloadActiveFile()}
+                />
               ) : (
                 /* Polished ZIP Inspection Screen */
                 <div className="space-y-5">

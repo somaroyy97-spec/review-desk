@@ -138,7 +138,26 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      sourcemap: false,
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'motion/react',
+        '@radix-ui/react-dialog',
+        '@radix-ui/react-slot',
+        '@radix-ui/react-tabs',
+        '@supabase/supabase-js',
+        'fflate',
+      ],
+    },
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },

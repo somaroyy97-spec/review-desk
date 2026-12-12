@@ -4,6 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createApiApp } from './src/server/app.js';
+import { getAllowedOrigins } from './src/server/security.js';
 import { isSupabaseConfigured } from './src/server/supabaseServer.js';
 import type { CollaboratorPresence } from './src/types/reviewDesk';
 
@@ -27,7 +28,7 @@ async function startServer() {
 
   // Create HTTP server & attach WebSocket server on same port (3000)
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const wsClients = new Set<WsClientMeta>();
 
   function broadcastToRoom(roomId: string, payload: unknown, exclude?: WebSocket) {
@@ -76,11 +77,21 @@ async function startServer() {
 
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-    if (url.pathname === '/ws/review') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
+    if (url.pathname !== '/ws/review') {
+      socket.destroy();
+      return;
     }
+    // Reject cross-origin WebSocket upgrades (CSWSH protection)
+    const origin = request.headers.origin;
+    const allowedOrigins = getAllowedOrigins(request as unknown as express.Request);
+    if (origin && !allowedOrigins.has(origin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
   });
 
   wss.on('connection', (ws) => {
@@ -100,6 +111,11 @@ async function startServer() {
         };
 
         if (msg.type === 'room:join' && msg.roomId && msg.userId) {
+          const actor = demoStore.getUserById(msg.userId);
+          if (!actor || actor.role !== 'reviewer') {
+            ws.close(1008, 'Reviewer authorization required');
+            return;
+          }
           const prevRoom = meta?.roomId;
           if (meta) wsClients.delete(meta);
           if (prevRoom && prevRoom !== msg.roomId) {
@@ -107,16 +123,16 @@ async function startServer() {
           }
           const colorIdx =
             Math.abs(
-              msg.userId.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0)
+              actor.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0)
             ) % PRESENCE_COLORS.length;
 
           meta = {
             ws,
             roomId: msg.roomId,
-            userId: msg.userId,
-            fullName: msg.fullName || 'Reviewer',
-            initials: msg.initials || 'RV',
-            activity: msg.activity || 'viewing',
+            userId: actor.id,
+            fullName: actor.fullName,
+            initials: actor.initials,
+            activity: msg.activity === 'drafting' ? 'drafting' : 'viewing',
             color: PRESENCE_COLORS[colorIdx],
             lastSeenAt: new Date().toISOString(),
           };

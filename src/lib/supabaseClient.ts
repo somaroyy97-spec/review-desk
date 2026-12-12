@@ -8,11 +8,16 @@ export const isClientSupabaseConfigured =
   !url.includes('your-project-ref') &&
   !anonKey.includes('your-supabase');
 
+/**
+ * Browser Supabase client configured strictly with persistSession: false so
+ * authentication tokens are NEVER stored in localStorage.
+ * Production HTTP sessions use HttpOnly, SameSite=Lax cookies managed by /api/auth/*.
+ */
 export const supabaseClient: SupabaseClient | null = isClientSupabaseConfigured
   ? createClient(url, anonKey, {
       auth: {
-        persistSession: true,
-        autoRefreshToken: true,
+        persistSession: false,
+        autoRefreshToken: false,
         detectSessionInUrl: true,
       },
     })

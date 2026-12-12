@@ -1,13 +1,40 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Express, type Request, type Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { DemoStore } from './demoStore.js';
 import {
   createRequestScopedSupabaseClient,
   createServiceRoleSupabaseClient,
+  getSupabaseServerConfig,
   isSupabaseConfigured,
 } from './supabaseServer.js';
+import {
+  ACCESS_COOKIE_NAME,
+  REFRESH_COOKIE_NAME,
+  clearAuthCookies,
+  correlationIdMiddleware,
+  corsAndCsrfMiddleware,
+  getAllowedOrigins,
+  getCorrelationId,
+  getTrustedClientIp,
+  hashIdentifier,
+  isValidUuid,
+  logSecurityEvent,
+  parseCookies,
+  safeDecodeHeaderFilename,
+  sanitizeClientError,
+  securityHeadersMiddleware,
+  setAuthCookies,
+  validateCallbackRedirectUrl,
+} from './security.js';
+import {
+  applyRateLimitHeaders,
+  clearRateLimit,
+  consumeRateLimit,
+  peekRateLimit,
+  type RateLimitCategory,
+} from './rateLimiter.js';
 import {
   analyzeSubmissionSimilarity,
   extractTextFromPdfBuffer,
@@ -34,10 +61,20 @@ import type {
   SimilarityReport,
   SubmissionRecord,
   UserProfile,
-} from '../types/reviewDesk';
+} from '../types/reviewDesk.js';
+
+const MAX_STUDENT_STORAGE_BYTES = 100 * 1024 * 1024; // 100 MB per-student storage quota
 
 // Ephemeral HMAC key for short-lived demo signed preview/download URLs
-const SIGNED_URL_SECRET = process.env.SIGNED_URL_SECRET || crypto.randomBytes(32).toString('hex');
+// On serverless (Vercel), derive a per-deployment secret so signed demo links verify across function instances.
+const SIGNED_URL_SECRET =
+  process.env.SIGNED_URL_SECRET ||
+  (process.env.VERCEL
+    ? crypto
+        .createHash('sha256')
+        .update(`review-desk-demo:${process.env.VERCEL_DEPLOYMENT_ID || process.env.VERCEL_PROJECT_PRODUCTION_URL || 'vercel'}`)
+        .digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 
 function signFileToken(payload: { versionId: string; userId: string; mode: 'preview' | 'download'; exp: number }): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -73,13 +110,25 @@ function verifyFileToken(token: string): { versionId: string; userId: string; mo
 
 function getBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith('Bearer ')) return null;
-  const token = auth.slice(7).trim();
-  return token || null;
+  if (auth && auth.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+    if (token) return token;
+  }
+  const cookies = parseCookies(req);
+  if (cookies[ACCESS_COOKIE_NAME]) {
+    return cookies[ACCESS_COOKIE_NAME];
+  }
+  return null;
+}
+
+function isPublicDemoEnabled(): boolean {
+  return process.env.DISABLE_PUBLIC_DEMO !== 'true';
 }
 
 function isDemoRequest(req: Request): boolean {
-  return req.headers['x-reviewdesk-mode'] === 'demo' || !isSupabaseConfigured();
+  if (!isSupabaseConfigured()) return true;
+  if (!isPublicDemoEnabled()) return false;
+  return req.headers['x-reviewdesk-mode'] === 'demo';
 }
 
 function resolveDemoActor(demoStore: DemoStore, req: Request): UserProfile | null {
@@ -88,11 +137,46 @@ function resolveDemoActor(demoStore: DemoStore, req: Request): UserProfile | nul
   return demoStore.getUserById(userId) ?? null;
 }
 
-function extractDocumentsFromBuffer(fileExt: AcceptedFileType, filename: string, buffer: Buffer): TextDocumentChunk[] {
+function extractDocumentsFromBuffer(fileExt: AcceptedFileType, filename: string, buffer: Buffer): {
+  documents: TextDocumentChunk[];
+  rejectedReason?: string;
+} {
   if (fileExt === 'zip') {
-    return inspectAndExtractZip(new Uint8Array(buffer)).documents;
+    const res = inspectAndExtractZip(new Uint8Array(buffer));
+    return { documents: res.documents, rejectedReason: res.rejectedReason };
   }
-  return [{ filename, content: extractTextFromPdfBuffer(new Uint8Array(buffer)) }];
+  return { documents: [{ filename, content: extractTextFromPdfBuffer(new Uint8Array(buffer)) }] };
+}
+
+async function enforceRateLimit(
+  req: Request,
+  res: Response,
+  category: RateLimitCategory,
+  identifier: string
+): Promise<boolean> {
+  const decision = await consumeRateLimit({
+    category,
+    identifier,
+    useDistributed: isSupabaseConfigured(),
+  });
+  applyRateLimitHeaders(res, decision);
+  if (!decision.allowed) {
+    void logSecurityEvent({
+      req,
+      eventType: `rate_limit_${category}`,
+      outcome: 'rate_limited',
+      detail: { category, degraded: Boolean(decision.degraded) },
+    });
+    if (decision.degraded) {
+      res.status(503).json({ error: 'Security rate-limit service temporarily unavailable. Please try again shortly.' });
+    } else {
+      res.status(429).json({
+        error: `Too many requests. Please retry after ${decision.retryAfterSeconds} seconds.`,
+      });
+    }
+    return false;
+  }
+  return true;
 }
 
 function mapSupabaseVersion(v: Record<string, unknown>) {
@@ -162,9 +246,11 @@ async function runSupabaseSimilarityAnalysis(params: {
     .eq('submission_version_id', versionId);
 
   try {
-    const docs = extractDocumentsFromBuffer(fileExt, filename, buffer);
+    const extracted = extractDocumentsFromBuffer(fileExt, filename, buffer);
+    if (extracted.rejectedReason) {
+      throw new Error(extracted.rejectedReason);
+    }
 
-    // Fetch up to 12 other student versions in the same assignment for peer comparison
     const { data: peerRows } = await serviceSb
       .from('submission_versions')
       .select('id, student_id, version_number, original_filename, file_ext, file_size_bytes, storage_path, profiles!student_id(full_name)')
@@ -181,11 +267,12 @@ async function runSupabaseSimilarityAnalysis(params: {
         .download(String(peer.storage_path));
       if (!blob) continue;
       const peerBuf = Buffer.from(await blob.arrayBuffer());
-      const peerDocs = extractDocumentsFromBuffer(
+      const peerExtracted = extractDocumentsFromBuffer(
         peer.file_ext as AcceptedFileType,
         String(peer.original_filename),
         peerBuf
       );
+      if (peerExtracted.rejectedReason) continue;
       const studentName = (peer.profiles as { full_name?: string } | null)?.full_name ?? 'Peer student';
       previousSubmissions.push({
         id: String(peer.id),
@@ -193,12 +280,12 @@ async function runSupabaseSimilarityAnalysis(params: {
         sourceLabel: `${studentName} (v${peer.version_number})`,
         sourceDetail: String(peer.original_filename),
         studentId: String(peer.student_id),
-        documents: peerDocs,
+        documents: peerExtracted.documents,
       });
     }
 
     const analysis = analyzeSubmissionSimilarity({
-      documents: docs,
+      documents: extracted.documents,
       studentId,
       previousSubmissions,
     });
@@ -247,35 +334,294 @@ async function runSupabaseSimilarityAnalysis(params: {
   }
 }
 
+async function resolveUserProfileFromToken(
+  sb: NonNullable<ReturnType<typeof createRequestScopedSupabaseClient>>,
+  token: string
+): Promise<
+  | { ok: true; user: UserProfile; courses: Array<{ id: string; code: string; title: string; term: string; timezone: string }>; authUser: NonNullable<Awaited<ReturnType<typeof sb.auth.getUser>>['data']['user']> }
+  | { ok: false; error: string; status: 401 | 503 }
+> {
+  const { data: authData, error: authErr } = await sb.auth.getUser(token);
+  if (authErr || !authData.user) {
+    return { ok: false, error: authErr?.message || 'Invalid or expired session.', status: 401 };
+  }
+
+  const { data: profile, error: profErr } = await sb
+    .from('profiles')
+    .select('id, email, full_name, avatar_initials, global_role')
+    .eq('id', authData.user.id)
+    .maybeSingle();
+
+  if (profErr) {
+    return { ok: false, error: 'Unable to load user profile.', status: 503 };
+  }
+
+  const { data: memberships, error: memErr } = await sb
+    .from('course_memberships')
+    .select('course_id, role, courses(id, code, title, term, timezone)')
+    .eq('user_id', authData.user.id);
+
+  if (memErr) {
+    return { ok: false, error: 'Unable to load course memberships.', status: 503 };
+  }
+
+  const hasReviewerRole = (memberships ?? []).some((m) => m.role === 'reviewer') || profile?.global_role === 'reviewer';
+  const courseIds = (memberships ?? []).map((m) => m.course_id as string);
+  const courses = (memberships ?? [])
+    .map((m) => {
+      const c = m.courses as unknown as { id: string; code: string; title: string; term: string; timezone: string } | null;
+      return c;
+    })
+    .filter((c): c is { id: string; code: string; title: string; term: string; timezone: string } => Boolean(c));
+
+  const user: UserProfile = {
+    id: authData.user.id,
+    email: profile?.email ?? authData.user.email ?? '',
+    fullName: profile?.full_name ?? authData.user.user_metadata?.full_name ?? authData.user.email ?? 'User',
+    initials: profile?.avatar_initials ?? 'RD',
+    role: hasReviewerRole ? 'reviewer' : 'student',
+    courseIds,
+  };
+
+  return { ok: true, user, courses, authUser: authData.user };
+}
+
 /**
- * Builds the Express application with all Review Desk API endpoints.
- * Used by both `server.ts` (local dev + Node production with WS) and `api/index.ts` (Vercel Serverless).
+ * Builds the Express application with security headers, CORS/CSRF protection,
+ * distributed rate limiting, BFF auth cookies, and all Review Desk API endpoints.
  */
 export function createApiApp(existingDemoStore?: DemoStore): { app: Express; demoStore: DemoStore } {
   const demoStore = existingDemoStore ?? new DemoStore();
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Never allow SW/proxy caching of API responses
-  app.use('/api', (_req, res, next) => {
+  app.use(correlationIdMiddleware);
+  app.use(securityHeadersMiddleware);
+
+  // Request timeout guard (uploads receive 30s; standard API receives 15s)
+  app.use('/api', (req, res, next) => {
+    const timeoutMs = req.path.endsWith('/submissions') && req.method === 'POST' ? 30_000 : 15_000;
+    req.setTimeout(timeoutMs);
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-    res.setHeader('Vary', 'Authorization, X-ReviewDesk-Mode, X-Demo-User-Id');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Vary', 'Authorization, Cookie, X-ReviewDesk-Mode, X-Demo-User-Id');
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use('/api', corsAndCsrfMiddleware);
+  app.use(express.json({ limit: '512kb' }));
 
   // 1. Public Config & Landing Preview
   app.get('/api/config', (_req, res) => {
+    const demoEnabled = isPublicDemoEnabled() || !isSupabaseConfigured();
     res.json({
       supabaseConfigured: isSupabaseConfigured(),
-      demoUsers: demoStore.users,
-      demoCourses: demoStore.courses,
+      demoEnabled,
+      wsEnabled: !process.env.VERCEL,
+      demoUsers: demoEnabled ? demoStore.users : [],
+      demoCourses: demoEnabled ? demoStore.courses : [],
       landingPreview: demoStore.getLandingPreviewData(),
     });
   });
 
-  // 2. Authenticated Session / Profile
+  // 1b. BFF Auth Endpoints (HttpOnly Cookies, Distributed Brute-Force Protection, No Enumeration)
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const cfg = getSupabaseServerConfig();
+    if (!cfg) return res.status(503).json({ error: 'Supabase authentication is not configured.' });
+
+    const { email, password } = (req.body || {}) as { email?: unknown; password?: unknown };
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanEmail || !cleanEmail.includes('@') || cleanEmail.length > 254 || !cleanPassword || cleanPassword.length > 512) {
+      return res.status(400).json({ error: 'Enter a valid email address and password.' });
+    }
+
+    const clientIp = getTrustedClientIp(req);
+    const ipOk = await enforceRateLimit(req, res, 'auth_login_ip', `ip:${clientIp}`);
+    if (!ipOk) return;
+
+    // Pre-check failed-login bucket without incrementing before verification
+    const failedCooldown = await peekRateLimit({
+      category: 'auth_login_failed',
+      identifier: `acct:${cleanEmail}`,
+      useDistributed: isSupabaseConfigured(),
+    });
+    if (!failedCooldown.allowed) {
+      applyRateLimitHeaders(res, failedCooldown);
+      void logSecurityEvent({
+        req,
+        eventType: 'rate_limit_auth_login_failed',
+        outcome: 'rate_limited',
+        detail: { emailHash: hashIdentifier(cleanEmail), degraded: Boolean(failedCooldown.degraded) },
+      });
+      if (failedCooldown.degraded) {
+        return res.status(503).json({ error: 'Security rate-limit service temporarily unavailable. Please try again shortly.' });
+      }
+      return res.status(429).json({
+        error: `Too many failed sign-in attempts. Please retry after ${failedCooldown.retryAfterSeconds} seconds.`,
+      });
+    }
+
+    const sbAuth = createRequestScopedSupabaseClient(cfg.anonKey);
+    if (!sbAuth) return res.status(503).json({ error: 'Authentication service unavailable.' });
+
+    const { data, error } = await sbAuth.auth.signInWithPassword({
+      email: cleanEmail,
+      password: cleanPassword,
+    });
+
+    if (error || !data.session || !data.user) {
+      const failAllowed = await enforceRateLimit(req, res, 'auth_login_failed', `acct:${cleanEmail}`);
+      void logSecurityEvent({
+        req,
+        eventType: 'auth_login_failed',
+        outcome: failAllowed ? 'denied' : 'rate_limited',
+        detail: { emailHash: hashIdentifier(cleanEmail) },
+      });
+      if (!failAllowed) return;
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    // Check if account is already throttled from prior brute-force attempts
+    const scoped = createRequestScopedSupabaseClient(data.session.access_token);
+    if (!scoped) return res.status(503).json({ error: 'Authentication service unavailable.' });
+
+    const resolved = await resolveUserProfileFromToken(scoped, data.session.access_token);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ error: resolved.error });
+    }
+
+    await clearRateLimit('auth_login_failed', `acct:${cleanEmail}`);
+    setAuthCookies(req, res, data.session.access_token, data.session.refresh_token, data.session.expires_in ?? 3600);
+
+    void logSecurityEvent({
+      req,
+      eventType: 'auth_login_success',
+      outcome: 'allowed',
+      actorId: resolved.user.id,
+      actorRole: resolved.user.role,
+    });
+
+    return res.json({
+      user: resolved.user,
+      courses: resolved.courses,
+      mode: 'supabase',
+      realtimeToken: data.session.access_token,
+    });
+  });
+
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    const token = getBearerToken(req);
+    if (token && isSupabaseConfigured()) {
+      const serviceSb = createServiceRoleSupabaseClient();
+      const scoped = createRequestScopedSupabaseClient(token);
+      if (serviceSb) {
+        try {
+          await serviceSb.auth.admin.signOut(token, 'global');
+        } catch {
+          // non-fatal
+        }
+      } else if (scoped) {
+        try {
+          await scoped.auth.signOut();
+        } catch {
+          // non-fatal
+        }
+      }
+      void logSecurityEvent({
+        req,
+        eventType: 'auth_logout',
+        outcome: 'allowed',
+      });
+    }
+    clearAuthCookies(req, res);
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/auth/refresh', async (req: Request, res: Response) => {
+    const cfg = getSupabaseServerConfig();
+    if (!cfg) return res.status(503).json({ error: 'Supabase not configured.' });
+    const cookies = parseCookies(req);
+    const refreshToken = cookies[REFRESH_COOKIE_NAME];
+    if (!refreshToken) return res.status(401).json({ error: 'No refresh session available.' });
+
+    const sb = createRequestScopedSupabaseClient(cfg.anonKey);
+    if (!sb) return res.status(503).json({ error: 'Supabase not configured.' });
+
+    const { data, error } = await sb.auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data.session) {
+      clearAuthCookies(req, res);
+      return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    }
+
+    setAuthCookies(req, res, data.session.access_token, data.session.refresh_token, data.session.expires_in ?? 3600);
+    return res.json({ realtimeToken: data.session.access_token });
+  });
+
+  app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+    const cfg = getSupabaseServerConfig();
+    if (!cfg) return res.status(503).json({ error: 'Supabase not configured.' });
+
+    const { email, redirectTo } = (req.body || {}) as { email?: unknown; redirectTo?: unknown };
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!cleanEmail || !cleanEmail.includes('@') || cleanEmail.length > 254) {
+      return res.status(400).json({ error: 'Enter a valid email address.' });
+    }
+
+    const clientIp = getTrustedClientIp(req);
+    if (!(await enforceRateLimit(req, res, 'auth_reset_ip', `ip:${clientIp}`))) return;
+    if (!(await enforceRateLimit(req, res, 'auth_reset', `acct:${cleanEmail}`))) return;
+
+    const allowedOrigins = getAllowedOrigins(req);
+    const validatedRedirect = validateCallbackRedirectUrl(redirectTo, allowedOrigins);
+    if (redirectTo !== undefined && !validatedRedirect) {
+      return res.status(400).json({ error: 'Invalid callback redirect URL.' });
+    }
+
+    const origin = Array.from(allowedOrigins)[0] || '';
+    const finalRedirect = validatedRedirect
+      ? (validatedRedirect.startsWith('/') && origin ? `${origin}${validatedRedirect}` : validatedRedirect)
+      : origin
+        ? `${origin}/auth/callback`
+        : undefined;
+
+    const sb = createRequestScopedSupabaseClient(cfg.anonKey);
+    if (sb) {
+      try {
+        await sb.auth.resetPasswordForEmail(cleanEmail, finalRedirect ? { redirectTo: finalRedirect } : undefined);
+      } catch {
+        // Generic response below prevents account enumeration
+      }
+    }
+
+    void logSecurityEvent({
+      req,
+      eventType: 'auth_password_reset_requested',
+      outcome: 'allowed',
+      detail: { emailHash: hashIdentifier(cleanEmail) },
+    });
+
+    return res.json({
+      message: 'If an account matches that email address, password reset instructions have been sent.',
+    });
+  });
+
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
+    const clientIp = getTrustedClientIp(req);
+    if (!(await enforceRateLimit(req, res, 'auth_register', `ip:${clientIp}`))) return;
+    void logSecurityEvent({
+      req,
+      eventType: 'auth_register_blocked',
+      outcome: 'denied',
+    });
+    return res.status(403).json({
+      error: 'Self-registration is disabled. Accounts and course roles are provisioned by course administrators.',
+    });
+  });
+
+  // 2. Authenticated Session / Profile (supports HttpOnly cookies + transparent refresh + Bearer token)
   app.get('/api/me', async (req: Request, res: Response) => {
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
@@ -283,54 +629,57 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       return res.json({ user: actor, courses: demoStore.courses, mode: 'demo' });
     }
 
-    const token = getBearerToken(req);
+    const cfg = getSupabaseServerConfig();
+    if (!cfg) return res.status(503).json({ error: 'Supabase is not configured.' });
+
+    let token = getBearerToken(req);
+    const cookies = parseCookies(req);
+    const refreshToken = cookies[REFRESH_COOKIE_NAME];
+
+    if (!token && refreshToken && !req.headers.authorization) {
+      const sbRefresh = createRequestScopedSupabaseClient(cfg.anonKey);
+      if (sbRefresh) {
+        const { data } = await sbRefresh.auth.refreshSession({ refresh_token: refreshToken });
+        if (data.session) {
+          token = data.session.access_token;
+          setAuthCookies(req, res, data.session.access_token, data.session.refresh_token, data.session.expires_in ?? 3600);
+        }
+      }
+    }
+
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
-    const sb = createRequestScopedSupabaseClient(token);
+
+    let sb = createRequestScopedSupabaseClient(token);
     if (!sb) return res.status(503).json({ error: 'Supabase is not configured.' });
 
-    const { data: authData, error: authErr } = await sb.auth.getUser(token);
-    if (authErr || !authData.user) {
-      return res.status(401).json({ error: authErr?.message || 'Invalid or expired session.' });
+    let resolved = await resolveUserProfileFromToken(sb, token);
+    if (!resolved.ok && resolved.status === 401 && refreshToken && !req.headers.authorization) {
+      const sbRefresh = createRequestScopedSupabaseClient(cfg.anonKey);
+      if (sbRefresh) {
+        const { data } = await sbRefresh.auth.refreshSession({ refresh_token: refreshToken });
+        if (data.session) {
+          token = data.session.access_token;
+          setAuthCookies(req, res, data.session.access_token, data.session.refresh_token, data.session.expires_in ?? 3600);
+          sb = createRequestScopedSupabaseClient(token);
+          if (sb) {
+            resolved = await resolveUserProfileFromToken(sb, token);
+          }
+        }
+      }
     }
 
-    const { data: profile, error: profErr } = await sb
-      .from('profiles')
-      .select('id, email, full_name, avatar_initials, global_role')
-      .eq('id', authData.user.id)
-      .maybeSingle();
-
-    if (profErr) {
-      return res.status(503).json({ error: `Unable to load user profile: ${profErr.message}` });
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ error: resolved.error });
     }
 
-    const { data: memberships, error: memErr } = await sb
-      .from('course_memberships')
-      .select('course_id, role, courses(id, code, title, term, timezone)')
-      .eq('user_id', authData.user.id);
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${resolved.user.id}`))) return;
 
-    if (memErr) {
-      return res.status(503).json({ error: `Unable to load course memberships: ${memErr.message}` });
-    }
-
-    const hasReviewerRole = (memberships ?? []).some((m) => m.role === 'reviewer') || profile?.global_role === 'reviewer';
-    const courseIds = (memberships ?? []).map((m) => m.course_id as string);
-    const courses = (memberships ?? [])
-      .map((m) => {
-        const c = m.courses as unknown as { id: string; code: string; title: string; term: string; timezone: string } | null;
-        return c;
-      })
-      .filter(Boolean);
-
-    const user: UserProfile = {
-      id: authData.user.id,
-      email: profile?.email ?? authData.user.email ?? '',
-      fullName: profile?.full_name ?? authData.user.user_metadata?.full_name ?? authData.user.email ?? 'User',
-      initials: profile?.avatar_initials ?? 'RD',
-      role: hasReviewerRole ? 'reviewer' : 'student',
-      courseIds,
-    };
-
-    return res.json({ user, courses, mode: 'supabase' });
+    return res.json({
+      user: resolved.user,
+      courses: resolved.courses,
+      mode: 'supabase',
+      realtimeToken: req.headers.authorization ? undefined : token,
+    });
   });
 
   // 3. Student Assignments List
@@ -338,6 +687,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'auth_read', `demo:${actor.id}`))) return;
       return res.json({ items: demoStore.getStudentAssignments(actor) });
     }
 
@@ -348,18 +698,19 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${authData.user.id}`))) return;
 
     const { data: assignments, error } = await sb
       .from('assignments')
       .select('*, courses(code, title)')
       .order('deadline_at', { ascending: true });
-    if (error) return res.status(400).json({ error: error.message });
+    if (error) return res.status(400).json({ error: sanitizeClientError(error, 'Could not load assignments.') });
 
     const { data: submissions, error: subErr } = await sb
       .from('submissions')
       .select('*, submission_versions(*, review_decisions(*, profiles!reviewer_id(full_name)))')
       .eq('student_id', authData.user.id);
-    if (subErr) return res.status(400).json({ error: subErr.message });
+    if (subErr) return res.status(400).json({ error: sanitizeClientError(subErr, 'Could not load submissions.') });
 
     const items = (assignments ?? []).map((a) => {
       const courseRel = a.courses as unknown as { code: string; title: string } | null;
@@ -418,6 +769,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor || actor.role !== 'reviewer') return res.status(403).json({ error: 'Reviewer access required.' });
+      if (!(await enforceRateLimit(req, res, 'auth_read', `demo:${actor.id}`))) return;
       return res.json({ assignments: demoStore.getReviewerAssignments(actor) });
     }
 
@@ -426,11 +778,24 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     const sb = createRequestScopedSupabaseClient(token);
     if (!sb) return res.status(503).json({ error: 'Supabase not configured.' });
 
+    const { data: authData } = await sb.auth.getUser(token);
+    if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${authData.user.id}`))) return;
+
+    const { data: memberships } = await sb
+      .from('course_memberships')
+      .select('course_id')
+      .eq('user_id', authData.user.id)
+      .eq('role', 'reviewer');
+    if (!memberships || memberships.length === 0) {
+      return res.status(403).json({ error: 'Reviewer access required.' });
+    }
+
     const { data, error } = await sb
       .from('assignments')
       .select('*, courses(code, title)')
       .order('created_at', { ascending: false });
-    if (error) return res.status(400).json({ error: error.message });
+    if (error) return res.status(400).json({ error: sanitizeClientError(error, 'Could not load assignments.') });
 
     const assignments = (data ?? []).map((a) => {
       const c = a.courses as unknown as { code: string; title: string } | null;
@@ -469,6 +834,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'admin_mutation', `demo:${actor.id}`))) return;
       const result = demoStore.createAssignment(actor, body);
       if (result.error) return res.status(result.statusCode || 400).json({ error: result.error });
       return res.status(201).json({ assignment: result.assignment });
@@ -481,6 +847,30 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'admin_mutation', `user:${authData.user.id}`))) return;
+
+    if (!isValidUuid(body.courseId)) {
+      return res.status(400).json({ error: 'Invalid courseId.' });
+    }
+
+    const { data: membership } = await sb
+      .from('course_memberships')
+      .select('role')
+      .eq('course_id', body.courseId)
+      .eq('user_id', authData.user.id)
+      .eq('role', 'reviewer')
+      .maybeSingle();
+
+    if (!membership) {
+      void logSecurityEvent({
+        req,
+        eventType: 'assignment_create_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+        targetId: body.courseId,
+      });
+      return res.status(403).json({ error: 'Only assigned course reviewers can create assignments.' });
+    }
 
     const check = validateAssignmentPayload(body);
     if (!check.valid) return res.status(400).json({ error: check.error });
@@ -501,7 +891,17 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .select('*, courses(code, title)')
       .single();
 
-    if (error) return res.status(403).json({ error: error.message });
+    if (error) return res.status(403).json({ error: sanitizeClientError(error, 'Assignment creation rejected.') });
+
+    void logSecurityEvent({
+      req,
+      eventType: 'assignment_created',
+      outcome: 'allowed',
+      actorId: authData.user.id,
+      actorRole: 'reviewer',
+      targetId: String(data.id),
+    });
+
     const c = data.courses as unknown as { code: string; title: string } | null;
     return res.status(201).json({
       assignment: {
@@ -537,15 +937,24 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'admin_mutation', `demo:${actor.id}`))) return;
       const result = demoStore.updateAssignment(actor, assignmentId, body);
       if (result.error) return res.status(result.statusCode || 400).json({ error: result.error });
       return res.json({ assignment: result.assignment });
+    }
+
+    if (!isValidUuid(assignmentId)) {
+      return res.status(400).json({ error: 'Invalid assignment identifier.' });
     }
 
     const token = getBearerToken(req);
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
     const sb = createRequestScopedSupabaseClient(token);
     if (!sb) return res.status(503).json({ error: 'Supabase not configured.' });
+
+    const { data: authData } = await sb.auth.getUser(token);
+    if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'admin_mutation', `user:${authData.user.id}`))) return;
 
     const check = validateAssignmentPayload(body);
     if (!check.valid) return res.status(400).json({ error: check.error });
@@ -566,7 +975,17 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .select('*, courses(code, title)')
       .single();
 
-    if (error) return res.status(403).json({ error: error.message });
+    if (error) return res.status(403).json({ error: sanitizeClientError(error, 'Assignment update rejected.') });
+
+    void logSecurityEvent({
+      req,
+      eventType: 'assignment_updated',
+      outcome: 'allowed',
+      actorId: authData.user.id,
+      actorRole: 'reviewer',
+      targetId: assignmentId,
+    });
+
     const c = data.courses as unknown as { code: string; title: string } | null;
     return res.json({
       assignment: {
@@ -592,6 +1011,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor || actor.role !== 'reviewer') return res.status(403).json({ error: 'Reviewer access required.' });
+      if (!(await enforceRateLimit(req, res, 'auth_read', `demo:${actor.id}`))) return;
       return res.json({ items: demoStore.getReviewQueue(actor) });
     }
 
@@ -602,6 +1022,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${authData.user.id}`))) return;
 
     const { data: memberships } = await sb
       .from('course_memberships')
@@ -609,6 +1030,12 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .eq('user_id', authData.user.id)
       .eq('role', 'reviewer');
     if (!memberships || memberships.length === 0) {
+      void logSecurityEvent({
+        req,
+        eventType: 'reviewer_queue_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+      });
       return res.status(403).json({ error: 'Reviewer access required.' });
     }
 
@@ -623,7 +1050,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .gt('latest_version_number', 0)
       .order('updated_at', { ascending: false });
 
-    if (error) return res.status(403).json({ error: error.message });
+    if (error) return res.status(403).json({ error: sanitizeClientError(error, 'Access denied.') });
 
     const items = (data ?? [])
       .map((row) => {
@@ -698,24 +1125,35 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
   // 5b. Export Instructor Review Feedback & Grades CSV Report (Reviewer-only, Formula-Safe RFC 4180)
   app.get('/api/reviewer/export-csv', async (req: Request, res: Response) => {
-    const assignmentId = typeof req.query.assignmentId === 'string' ? req.query.assignmentId : 'all';
-    const status = typeof req.query.status === 'string' ? req.query.status : 'all';
-    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const assignmentId = typeof req.query.assignmentId === 'string' ? req.query.assignmentId.trim() : 'all';
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 120) : '';
     const dateStamp = new Date().toISOString().slice(0, 10);
     const filename = `review-desk-grades-feedback-${dateStamp}.csv`;
+
+    const validStatuses = new Set(['all', 'submitted', 'revision_requested', 'reviewed']);
+    if (!validStatuses.has(status)) {
+      return res.status(400).json({ error: 'Invalid status filter.' });
+    }
 
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      const category: RateLimitCategory = search.trim() ? 'search_query' : 'auth_read';
+      if (!(await enforceRateLimit(req, res, category, `demo:${actor.id}`))) return;
       const result = demoStore.exportInstructorCsv(actor, { assignmentId, status, search });
       if (result.error || result.csv === undefined) {
         return res.status(result.statusCode || 403).json({ error: result.error ?? 'Export denied.' });
       }
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Export-Row-Count', String(result.rowCount ?? 0));
       return res.send(result.csv);
+    }
+
+    if (assignmentId !== 'all' && !isValidUuid(assignmentId)) {
+      return res.status(400).json({ error: 'Invalid assignmentId filter.' });
     }
 
     const token = getBearerToken(req);
@@ -725,6 +1163,9 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+
+    const category: RateLimitCategory = search.trim() ? 'search_query' : 'auth_read';
+    if (!(await enforceRateLimit(req, res, category, `user:${authData.user.id}`))) return;
 
     const { data: memberships, error: memErr } = await sb
       .from('course_memberships')
@@ -760,7 +1201,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     }
 
     const { data, error } = await queryBuilder;
-    if (error) return res.status(403).json({ error: error.message });
+    if (error) return res.status(403).json({ error: sanitizeClientError(error, 'Export denied.') });
 
     const tzMap: Record<string, string> = {};
     const q = search.trim().toLowerCase();
@@ -813,7 +1254,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     const csv = buildInstructorCsvReport(csvRows);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Export-Row-Count', String(csvRows.length));
     return res.send(csv);
   });
@@ -824,15 +1265,24 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'auth_read', `demo:${actor.id}`))) return;
       const detail = demoStore.getSubmissionDetail(actor, submissionId);
       if (!detail) return res.status(403).json({ error: 'You do not have permission to view this submission.' });
       return res.json(detail);
+    }
+
+    if (!isValidUuid(submissionId)) {
+      return res.status(400).json({ error: 'Invalid submission identifier.' });
     }
 
     const token = getBearerToken(req);
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
     const sb = createRequestScopedSupabaseClient(token);
     if (!sb) return res.status(503).json({ error: 'Supabase not configured.' });
+
+    const { data: authData } = await sb.auth.getUser(token);
+    if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${authData.user.id}`))) return;
 
     const { data: sub, error } = await sb
       .from('submissions')
@@ -846,6 +1296,13 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .maybeSingle();
 
     if (error || !sub) {
+      void logSecurityEvent({
+        req,
+        eventType: 'submission_access_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+        targetId: submissionId,
+      });
       return res.status(403).json({ error: 'Submission not found or access denied.' });
     }
 
@@ -920,9 +1377,9 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
   app.post('/api/assignments/:assignmentId/submissions', rawUploadParser, async (req: Request, res: Response) => {
     const assignmentId = String(req.params.assignmentId);
-    const rawFilename = decodeURIComponent(String(req.headers['x-file-name'] || 'submission.pdf'));
+    const rawFilename = safeDecodeHeaderFilename(req.headers['x-file-name']);
     const mimeType = String(req.headers['x-file-mime'] || req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
-    const idempotencyKey = String(req.headers['x-idempotency-key'] || crypto.randomUUID()).trim();
+    const idempotencyKey = String(req.headers['x-idempotency-key'] || crypto.randomUUID()).trim().slice(0, 128);
     const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
 
     if (buffer.length === 0) {
@@ -932,6 +1389,13 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'file_upload', `demo:${actor.id}`))) return;
+      if (rawFilename.toLowerCase().endsWith('.zip')) {
+        const zipCheck = inspectAndExtractZip(new Uint8Array(buffer));
+        if (zipCheck.rejectedReason) {
+          return res.status(400).json({ error: zipCheck.rejectedReason });
+        }
+      }
       const result = demoStore.submitVersion({
         actor,
         assignmentId,
@@ -947,6 +1411,10 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
     }
 
+    if (!isValidUuid(assignmentId)) {
+      return res.status(400).json({ error: 'Invalid assignment identifier.' });
+    }
+
     const token = getBearerToken(req);
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
     const sb = createRequestScopedSupabaseClient(token);
@@ -955,6 +1423,9 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
 
+    if (!(await enforceRateLimit(req, res, 'submission_create', `user:${authData.user.id}`))) return;
+    if (!(await enforceRateLimit(req, res, 'file_upload', `user:${authData.user.id}`))) return;
+
     const { data: assignment, error: asgnErr } = await sb
       .from('assignments')
       .select('*')
@@ -962,7 +1433,6 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .single();
     if (asgnErr || !assignment) return res.status(404).json({ error: 'Assignment not found or access denied.' });
 
-    // Verify caller holds student membership on this course
     const { data: membership } = await sb
       .from('course_memberships')
       .select('role')
@@ -971,6 +1441,13 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .maybeSingle();
 
     if (!membership || membership.role !== 'student') {
+      void logSecurityEvent({
+        req,
+        eventType: 'submission_upload_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+        targetId: assignmentId,
+      });
       return res.status(403).json({ error: 'Only enrolled students in this course can submit coursework.' });
     }
 
@@ -989,6 +1466,13 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       return res.status(400).json({ error: fileCheck.error });
     }
 
+    if (fileCheck.ext === 'zip') {
+      const zipCheck = inspectAndExtractZip(new Uint8Array(buffer));
+      if (zipCheck.rejectedReason) {
+        return res.status(400).json({ error: zipCheck.rejectedReason });
+      }
+    }
+
     // Idempotency pre-check before uploading a duplicate object to Storage
     const { data: existingVersion } = await sb
       .from('submission_versions')
@@ -1004,6 +1488,16 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
     }
 
+    // Per-student cumulative storage quota check
+    const { data: usageRows } = await sb
+      .from('submission_versions')
+      .select('file_size_bytes')
+      .eq('student_id', authData.user.id);
+    const usedBytes = (usageRows ?? []).reduce((sum, r) => sum + Number(r.file_size_bytes ?? 0), 0);
+    if (usedBytes + buffer.length > MAX_STUDENT_STORAGE_BYTES) {
+      return res.status(413).json({ error: 'Per-user submission storage quota exceeded.' });
+    }
+
     const safeName = sanitizeFilename(rawFilename);
     const storagePath = `${assignment.course_id}/${assignment.id}/${authData.user.id}/${crypto.randomUUID()}/${safeName}`;
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
@@ -1016,7 +1510,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
 
     if (uploadErr) {
-      return res.status(403).json({ error: `Storage upload rejected: ${uploadErr.message}` });
+      return res.status(403).json({ error: sanitizeClientError(uploadErr, 'Storage upload rejected.') });
     }
 
     const { data: finalized, error: rpcErr } = await sb.rpc('finalize_submission_version', {
@@ -1034,16 +1528,14 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     const serviceSb = createServiceRoleSupabaseClient();
 
     if (rpcErr || !finalized) {
-      // Clean up orphaned storage file on failed finalization
       if (serviceSb) {
         await serviceSb.storage.from('lab-submissions').remove([storagePath]);
       } else {
         await sb.storage.from('lab-submissions').remove([storagePath]);
       }
-      return res.status(400).json({ error: rpcErr?.message ?? 'Could not finalize submission.' });
+      return res.status(400).json({ error: sanitizeClientError(rpcErr, 'Could not finalize submission.') });
     }
 
-    // If concurrent retry hit idempotency inside the RPC, clean up the second blob
     if (finalized.storage_path !== storagePath && serviceSb) {
       await serviceSb.storage.from('lab-submissions').remove([storagePath]);
     } else if (serviceSb) {
@@ -1058,6 +1550,16 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
     }
 
+    void logSecurityEvent({
+      req,
+      eventType: 'submission_version_created',
+      outcome: 'allowed',
+      actorId: authData.user.id,
+      actorRole: 'student',
+      targetId: String(finalized.id),
+      detail: { versionNumber: Number(finalized.version_number), fileSizeBytes: buffer.length },
+    });
+
     return res.status(201).json({
       version: mapSupabaseVersion(finalized as Record<string, unknown>),
     });
@@ -1066,14 +1568,20 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
   // 8. Private Reviewer Draft Save
   app.put('/api/versions/:versionId/draft', async (req: Request, res: Response) => {
     const versionId = String(req.params.versionId);
-    const draftText = String((req.body as { draftText?: string })?.draftText ?? '');
+    const rawDraft = (req.body as { draftText?: unknown })?.draftText;
+    const draftText = typeof rawDraft === 'string' ? rawDraft.slice(0, 20_000) : '';
 
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'auth_write', `demo:${actor.id}`))) return;
       const result = demoStore.saveDraft(actor, versionId, draftText);
       if (result.error) return res.status(result.statusCode || 400).json({ error: result.error });
       return res.json({ draft: result.draft });
+    }
+
+    if (!isValidUuid(versionId)) {
+      return res.status(400).json({ error: 'Invalid version identifier.' });
     }
 
     const token = getBearerToken(req);
@@ -1083,6 +1591,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_write', `user:${authData.user.id}`))) return;
 
     const editorName = authData.user.user_metadata?.full_name || authData.user.email || 'Reviewer';
     const { data, error } = await sb
@@ -1100,7 +1609,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .select('*')
       .single();
 
-    if (error) return res.status(403).json({ error: error.message });
+    if (error) return res.status(403).json({ error: sanitizeClientError(error, 'Draft save rejected.') });
     return res.json({
       draft: {
         submissionVersionId: data.submission_version_id,
@@ -1115,7 +1624,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
   // 9. Publish Review Decision ("Mark reviewed" or "Request revision") with Optional Grade & Stale-Version Protection
   app.post('/api/versions/:versionId/decision', async (req: Request, res: Response) => {
     const versionId = String(req.params.versionId);
-    const { decision, grade, feedback, expectedLatestVersionNumber } = req.body as {
+    const { decision, grade, feedback, expectedLatestVersionNumber } = (req.body || {}) as {
       decision: ReviewDecisionType;
       grade?: string | null;
       feedback: string;
@@ -1131,15 +1640,18 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       return res.status(400).json({ error: gradeCheck.error });
     }
 
+    const boundedFeedback = typeof feedback === 'string' ? feedback.slice(0, 10_000) : '';
+
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'auth_write', `demo:${actor.id}`))) return;
       const result = demoStore.publishReviewDecision({
         actor,
         versionId,
         decision,
         grade: gradeCheck.value,
-        feedback: feedback ?? '',
+        feedback: boundedFeedback,
         expectedLatestVersionNumber,
       });
       if (result.error) return res.status(result.statusCode || 400).json({ error: result.error });
@@ -1149,6 +1661,10 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
     }
 
+    if (!isValidUuid(versionId)) {
+      return res.status(400).json({ error: 'Invalid version identifier.' });
+    }
+
     const token = getBearerToken(req);
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
     const sb = createRequestScopedSupabaseClient(token);
@@ -1156,8 +1672,9 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_write', `user:${authData.user.id}`))) return;
 
-    const validation = validateReviewDecision(decision, feedback ?? '');
+    const validation = validateReviewDecision(decision, boundedFeedback);
     if (!validation.valid) return res.status(400).json({ error: validation.error });
 
     const { data: ver, error: verErr } = await sb
@@ -1183,12 +1700,21 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
         reviewer_id: authData.user.id,
         decision,
         grade: gradeCheck.value,
-        feedback: (feedback ?? '').trim() || 'Reviewed and approved with no revisions required.',
+        feedback: boundedFeedback.trim() || 'Reviewed and approved with no revisions required.',
       })
       .select('*')
       .single();
 
-    if (decErr) return res.status(403).json({ error: decErr.message });
+    if (decErr) {
+      void logSecurityEvent({
+        req,
+        eventType: 'review_decision_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+        targetId: versionId,
+      });
+      return res.status(403).json({ error: sanitizeClientError(decErr, 'Review decision rejected.') });
+    }
 
     const { error: subUpdErr } = await sb
       .from('submissions')
@@ -1196,13 +1722,23 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .eq('id', ver.submission_id);
 
     if (subUpdErr) {
-      return res.status(500).json({ error: `Failed to update submission status: ${subUpdErr.message}` });
+      return res.status(500).json({ error: 'Failed to update submission status.' });
     }
 
     await sb
       .from('review_drafts')
       .delete()
       .eq('submission_version_id', ver.id);
+
+    void logSecurityEvent({
+      req,
+      eventType: 'review_decision_published',
+      outcome: 'allowed',
+      actorId: authData.user.id,
+      actorRole: 'reviewer',
+      targetId: versionId,
+      detail: { decision },
+    });
 
     return res.status(201).json({ decision: createdDec });
   });
@@ -1213,9 +1749,14 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'admin_mutation', `demo:${actor.id}`))) return;
       const result = demoStore.rerunSimilarity(actor, versionId);
       if (result.error) return res.status(result.statusCode || 400).json({ error: result.error });
       return res.json({ report: result.report });
+    }
+
+    if (!isValidUuid(versionId)) {
+      return res.status(400).json({ error: 'Invalid version identifier.' });
     }
 
     const token = getBearerToken(req);
@@ -1225,13 +1766,13 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
 
     const { data: authData } = await sb.auth.getUser(token);
     if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'admin_mutation', `user:${authData.user.id}`))) return;
 
     const serviceSb = createServiceRoleSupabaseClient();
     if (!serviceSb) {
-      return res.status(501).json({ error: 'Configure SUPABASE_SERVICE_ROLE_KEY to re-run similarity worker against Storage.' });
+      return res.status(501).json({ error: 'Server similarity worker is unavailable.' });
     }
 
-    // Verify caller is an assigned course reviewer for this version
     const { data: ver, error: verErr } = await sb
       .from('submission_versions')
       .select('id, assignment_id, student_id, original_filename, file_ext, storage_path, assignments(course_id)')
@@ -1262,7 +1803,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .download(String(ver.storage_path));
 
     if (dlErr || !blob) {
-      return res.status(500).json({ error: dlErr?.message ?? 'Could not download submission artifact.' });
+      return res.status(500).json({ error: 'Could not retrieve submission artifact.' });
     }
 
     const report = await runSupabaseSimilarityAnalysis({
@@ -1289,6 +1830,7 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
     if (isDemoRequest(req)) {
       const actor = resolveDemoActor(demoStore, req);
       if (!actor) return res.status(401).json({ error: 'Unauthorized' });
+      if (!(await enforceRateLimit(req, res, 'auth_read', `demo:${actor.id}`))) return;
       const file = demoStore.getAuthorizedFile(actor, versionId);
       if (!file) {
         return res.status(403).json({ error: 'You are not authorized to access this submission file.' });
@@ -1309,10 +1851,18 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       });
     }
 
+    if (!isValidUuid(versionId)) {
+      return res.status(400).json({ error: 'Invalid version identifier.' });
+    }
+
     const token = getBearerToken(req);
     if (!token) return res.status(401).json({ error: 'Authentication required.' });
     const sb = createRequestScopedSupabaseClient(token);
     if (!sb) return res.status(503).json({ error: 'Supabase not configured.' });
+
+    const { data: authData } = await sb.auth.getUser(token);
+    if (!authData.user) return res.status(401).json({ error: 'Invalid session.' });
+    if (!(await enforceRateLimit(req, res, 'auth_read', `user:${authData.user.id}`))) return;
 
     const { data: ver, error: verErr } = await sb
       .from('submission_versions')
@@ -1321,29 +1871,46 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       .maybeSingle();
 
     if (verErr || !ver) {
+      void logSecurityEvent({
+        req,
+        eventType: 'storage_signed_url_denied',
+        outcome: 'denied',
+        actorId: authData.user.id,
+        targetId: versionId,
+      });
       return res.status(403).json({ error: 'Not authorized to access this submission file.' });
     }
 
+    const downloadFilename = sanitizeFilename(String(ver.original_filename));
     const { data: signed, error: signErr } = await sb.storage
       .from('lab-submissions')
       .createSignedUrl(ver.storage_path, 300, {
-        download: mode === 'download' ? ver.original_filename : undefined,
+        download: mode === 'download' ? downloadFilename : undefined,
       });
 
     if (signErr || !signed) {
-      return res.status(403).json({ error: signErr?.message ?? 'Could not issue signed URL.' });
+      return res.status(403).json({ error: sanitizeClientError(signErr, 'Could not issue signed URL.') });
     }
+
+    void logSecurityEvent({
+      req,
+      eventType: 'storage_signed_url_issued',
+      outcome: 'allowed',
+      actorId: authData.user.id,
+      targetId: versionId,
+      detail: { mode },
+    });
 
     return res.json({
       url: signed.signedUrl,
-      filename: ver.original_filename,
+      filename: downloadFilename,
       mimeType: ver.mime_type,
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
       mode,
     });
   });
 
-  // 12. Stream Verified Signed File (Demo Storage, strict path confinement)
+  // 12. Stream Verified Signed File (Demo Storage, strict path confinement + sandbox CSP)
   app.get('/api/files/signed', (req: Request, res: Response) => {
     const rawToken = String(req.query.token || '');
     const verified = verifyFileToken(rawToken);
@@ -1361,13 +1928,47 @@ export function createApiApp(existingDemoStore?: DemoStore): { app: Express; dem
       return res.status(404).json({ error: 'File artifact unavailable.' });
     }
 
-    const disposition = verified.mode === 'download' ? 'attachment' : 'inline';
-    const safeFilename = sanitizeFilename(file.originalFilename);
-    res.setHeader('Content-Type', file.mimeType);
+    const isPdf = file.mimeType === 'application/pdf';
+    const disposition = verified.mode === 'download' || !isPdf ? 'attachment' : 'inline';
+    const safeFilename = sanitizeFilename(file.originalFilename).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Type', isPdf ? 'application/pdf' : 'application/zip');
     res.setHeader('Content-Disposition', `${disposition}; filename="${safeFilename}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
+    if (disposition === 'inline') {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'self'");
+    } else {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; frame-ancestors 'none'");
+    }
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     fs.createReadStream(resolvedPath).pipe(res);
+  });
+
+  // Structured error handler (handles oversized bodies & avoids stack trace leaks)
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const status = (err as { status?: number; statusCode?: number })?.status ||
+      (err as { statusCode?: number })?.statusCode ||
+      500;
+    const errType = (err as { type?: string })?.type;
+    if (errType === 'entity.too.large' || status === 413) {
+      res.status(413).json({ error: 'Request payload exceeds the maximum allowed size.' });
+      return;
+    }
+    if (status === 400 && errType === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Malformed JSON payload.' });
+      return;
+    }
+    void logSecurityEvent({
+      req,
+      eventType: 'unhandled_api_error',
+      outcome: 'error',
+      detail: { status, correlationId: getCorrelationId(req) },
+    });
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: status < 500 ? sanitizeClientError(err, 'Invalid request.') : 'Internal server error.',
+      requestId: getCorrelationId(req),
+    });
   });
 
   return { app, demoStore };

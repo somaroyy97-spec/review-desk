@@ -48,7 +48,10 @@
         color: #47544f;
         margin: 0 0 22px;
       }
-      button {
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         background: #0b1210;
         color: #ffffff;
         border: 0;
@@ -57,6 +60,7 @@
         min-height: 44px;
         font-size: 14px;
         font-weight: 500;
+        text-decoration: none;
         cursor: pointer;
       }
       footer {
@@ -76,7 +80,7 @@
         Review Desk requires an internet connection to upload coursework files, fetch private
         submissions, and publish reviews. Reconnect and try again.
       </p>
-      <button type="button" onclick="window.location.reload()">Try again</button>
+      <a class="btn" href="/">Try again</a>
       <footer>Made with love By soma roy</footer>
     </main>
   </body>

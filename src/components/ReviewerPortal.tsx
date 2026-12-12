@@ -37,6 +37,7 @@ interface ReviewerPortalProps {
   view: 'reviewer_queue' | 'reviewer_assignments';
   actor: UserProfile;
   mode: AppMode;
+  wsEnabled?: boolean;
   courses: Course[];
   assignments: Assignment[];
   queueItems: ReviewQueueItem[];
@@ -63,6 +64,7 @@ export function ReviewerPortal({
   view,
   actor,
   mode,
+  wsEnabled = true,
   courses,
   assignments,
   queueItems,
@@ -138,9 +140,9 @@ export function ReviewerPortal({
     });
   };
 
-  // Live refresh similarity updates in the queue via WebSocket when in demo mode
+  // Live refresh similarity updates in the queue via WebSocket when in local demo mode
   useEffect(() => {
-    if (mode !== 'demo' || selectedSubmissionId) return;
+    if (mode !== 'demo' || !wsEnabled || selectedSubmissionId) return;
     let ws: WebSocket | null = null;
     try {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -169,7 +171,7 @@ export function ReviewerPortal({
         }
       }
     };
-  }, [mode, selectedSubmissionId, onRefreshAll]);
+  }, [mode, wsEnabled, selectedSubmissionId, onRefreshAll]);
 
   const filteredQueue = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -279,6 +281,7 @@ export function ReviewerPortal({
         submissionId={selectedSubmissionId}
         actor={actor}
         mode={mode}
+        wsEnabled={wsEnabled}
         authCtx={authCtx}
         isOnline={isOnline}
         onBackToQueue={handleBackToQueue}

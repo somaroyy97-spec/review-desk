@@ -24,13 +24,18 @@ export interface AuthRequestContext {
 
 export interface AppConfigResponse {
   supabaseConfigured: boolean;
+  demoEnabled?: boolean;
+  wsEnabled?: boolean;
   demoUsers: UserProfile[];
   demoCourses: Course[];
   landingPreview: StudentAssignmentItem;
 }
 
 function buildHeaders(ctx: AuthRequestContext, extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
+  const headers: Record<string, string> = {
+    'X-ReviewDesk-Client': '1',
+    ...extra,
+  };
   if (ctx.mode === 'demo') {
     headers['X-ReviewDesk-Mode'] = 'demo';
     if (ctx.demoUserId) headers['X-Demo-User-Id'] = ctx.demoUserId;
@@ -53,13 +58,53 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 export async function fetchAppConfig(): Promise<AppConfigResponse> {
-  const res = await fetch('/api/config', { cache: 'no-store' });
+  const res = await fetch('/api/config', { cache: 'no-store', credentials: 'same-origin' });
   return parseJson<AppConfigResponse>(res);
 }
 
-export async function fetchMe(ctx: AuthRequestContext): Promise<{ user: UserProfile; courses: Course[]; mode: AppMode }> {
+export async function loginWithPasswordApi(
+  email: string,
+  password: string
+): Promise<{ user: UserProfile; courses: Course[]; mode: AppMode; realtimeToken?: string }> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ReviewDesk-Client': '1',
+    },
+    body: JSON.stringify({ email, password }),
+  });
+  return parseJson(res);
+}
+
+export async function logoutApi(): Promise<void> {
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'X-ReviewDesk-Client': '1' },
+  }).catch(() => {});
+}
+
+export async function requestPasswordResetApi(email: string): Promise<{ message: string }> {
+  const res = await fetch('/api/auth/reset-password', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ReviewDesk-Client': '1',
+    },
+    body: JSON.stringify({ email, redirectTo: `${window.location.origin}/auth/callback` }),
+  });
+  return parseJson(res);
+}
+
+export async function fetchMe(
+  ctx: AuthRequestContext
+): Promise<{ user: UserProfile; courses: Course[]; mode: AppMode; realtimeToken?: string }> {
   const res = await fetch('/api/me', {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   return parseJson(res);
@@ -68,6 +113,7 @@ export async function fetchMe(ctx: AuthRequestContext): Promise<{ user: UserProf
 export async function fetchStudentAssignments(ctx: AuthRequestContext): Promise<StudentAssignmentItem[]> {
   const res = await fetch('/api/student/assignments', {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   const data = await parseJson<{ items: StudentAssignmentItem[] }>(res);
@@ -77,6 +123,7 @@ export async function fetchStudentAssignments(ctx: AuthRequestContext): Promise<
 export async function fetchReviewerAssignments(ctx: AuthRequestContext): Promise<Assignment[]> {
   const res = await fetch('/api/reviewer/assignments', {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   const data = await parseJson<{ assignments: Assignment[] }>(res);
@@ -98,6 +145,7 @@ export async function createAssignmentApi(
 ): Promise<Assignment> {
   const res = await fetch('/api/reviewer/assignments', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: buildHeaders(ctx, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
@@ -120,6 +168,7 @@ export async function updateAssignmentApi(
 ): Promise<Assignment> {
   const res = await fetch(`/api/reviewer/assignments/${encodeURIComponent(assignmentId)}`, {
     method: 'PUT',
+    credentials: 'same-origin',
     headers: buildHeaders(ctx, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
@@ -130,6 +179,7 @@ export async function updateAssignmentApi(
 export async function fetchReviewQueue(ctx: AuthRequestContext): Promise<ReviewQueueItem[]> {
   const res = await fetch('/api/reviewer/queue', {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   const data = await parseJson<{ items: ReviewQueueItem[] }>(res);
@@ -146,6 +196,7 @@ export async function fetchSubmissionDetail(
 }> {
   const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}`, {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   return parseJson(res);
@@ -167,6 +218,7 @@ export function uploadSubmissionVersion(params: {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/assignments/${encodeURIComponent(assignmentId)}/submissions`, true);
+    xhr.withCredentials = true;
 
     const headers = buildHeaders(ctx, {
       'Content-Type': file.type || 'application/octet-stream',
@@ -219,6 +271,7 @@ export async function saveReviewerDraft(
 ): Promise<{ draft: { submissionVersionId: string; draftText: string; updatedByName: string; updatedAt: string } }> {
   const res = await fetch(`/api/versions/${encodeURIComponent(versionId)}/draft`, {
     method: 'PUT',
+    credentials: 'same-origin',
     headers: buildHeaders(ctx, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ draftText }),
   });
@@ -237,6 +290,7 @@ export async function publishReviewDecisionApi(
 ): Promise<{ decision: ReviewDecision; submission?: SubmissionRecord }> {
   const res = await fetch(`/api/versions/${encodeURIComponent(versionId)}/decision`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: buildHeaders(ctx, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
@@ -260,6 +314,7 @@ export async function downloadInstructorCsvApi(
   const qs = params.toString();
   const res = await fetch(`/api/reviewer/export-csv${qs ? `?${qs}` : ''}`, {
     headers: buildHeaders(ctx),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
 
@@ -294,6 +349,7 @@ export async function rerunSimilarityCheckApi(
 ): Promise<{ report: SimilarityReport }> {
   const res = await fetch(`/api/versions/${encodeURIComponent(versionId)}/similarity/rerun`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: buildHeaders(ctx),
   });
   return parseJson(res);
@@ -308,6 +364,7 @@ export async function fetchSignedFileUrl(
     `/api/versions/${encodeURIComponent(versionId)}/signed-url?mode=${encodeURIComponent(mode)}`,
     {
       headers: buildHeaders(ctx),
+      credentials: 'same-origin',
       cache: 'no-store',
     }
   );

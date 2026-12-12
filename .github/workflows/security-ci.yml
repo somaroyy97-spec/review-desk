@@ -1,0 +1,46 @@
+name: Security CI Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Run unit and security tests
+        run: npm test
+
+      - name: Audit high/critical dependency advisories
+        run: npm audit --audit-level=high
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Scan source and dist bundle for leaked secrets
+        run: |
+          if grep -rnE "sb_secret_[A-Za-z0-9_-]{12,}|SUPABASE_SERVICE_ROLE_KEY=eyJ|-----BEGIN PRIVATE KEY-----" src/ api/ server.ts public/ dist/; then
+            echo "Potential secret detected in source or production bundle"
+            exit 1
+          fi

@@ -1,99 +1,108 @@
 # Review Desk
 
-A lab submission and feedback portal built by **Soma Roy** featuring versioned coursework uploads (PDF & ZIP), immutable receipts, automated similarity checking, and real-time collaborative reviewing.
+**Built by Soma Roy** — A calm, mobile-ready coursework submission and feedback portal with immutable versioned receipts, automated similarity verification, and collaborative live review.
 
-**Live Production URL:** https://review-desk-neon.vercel.app
+**Live App:** [https://review-desk-neon.vercel.app](https://review-desk-neon.vercel.app)
 
-## Architecture
+## Visual Preview
 
-- **Frontend**: React 19, TypeScript (strict), Tailwind CSS v4, Radix accessible primitives, locally bundled Inter & JetBrains Mono fonts, PWA via `vite-plugin-pwa`.
-- **Backend**: Express 4 + WebSocket (`ws`) server (`server.ts` / `src/server/app.ts`) mounting Vite middleware in local development and deployed to Vercel via `api/index.ts` and `vercel.json` (static Vite SPA in `dist/` + Express serverless API on `/api/*`).
-- **Offline & Cache Safety**: Workbox precaches only the public application shell, icons, fonts, and `offline.html`. All `/api/*` routes, `*.supabase.co` endpoints, `/storage/v1/`, `/auth/v1/`, `/rest/v1/`, and signed URLs (`?token=`, `?signature=`) are forced to `NetworkOnly` with `Cache-Control: private, no-store, max-age=0`.
+![Review Desk mint-and-white desktop landing page showing the embedded Lab 04 assignment workspace preview](docs/images/landing-desktop.png)
 
-## Demo Mode vs. Live Mode
+![Review Desk desktop reviewer workspace displaying Aarav Sharma's v1 PDF submission preview, version history, and published revision feedback](docs/images/reviewer-workspace.png)
 
-Review Desk supports two cleanly separated modes:
-
-- **Explore demo (sandbox)**: Available directly from the landing page without signing in. Uses an isolated in-memory/temp-disk `DemoStore` with sample course `CS-304 · Modern Web Development` (`Asia/Kolkata`), sample personas (`Aarav Sharma`, `Diya Sen`, `Prof. Ananya Mehta`, `Dr. Kabir Rao`), real PDF/ZIP uploads, similarity checks, and local WebSocket co-drafting. Demo data never touches real Supabase accounts or storage.
-- **Live mode (Supabase)**: When Supabase environment variables are configured, **Sign in** authenticates real accounts via Supabase Auth (`signInWithPassword` and URL callbacks). Every API request constructs a request-scoped Supabase client with the caller's JWT so PostgreSQL Row-Level Security (RLS) and private `lab-submissions` Storage policies enforce all reads, writes, and short-lived signed URLs. Live reviewer presence and draft syncing run over Supabase Realtime channels.
-
-## Local Setup
-
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Copy the environment template and fill in your Supabase project values (leave unset to run in Demo sandbox mode):
-   ```bash
-   cp .env.example .env
-   ```
-   Required variables:
-   - `VITE_SUPABASE_URL` / `SUPABASE_URL` — Supabase project URL
-   - `VITE_SUPABASE_ANON_KEY` / `SUPABASE_ANON_KEY` — Supabase publishable/anon key
-   - `SUPABASE_SERVICE_ROLE_KEY` — Server-side privileged key (never expose to browsers or commit to Git)
-   - `APP_URL` — Application origin (`http://localhost:3000` locally, or your production URL)
-   - `DEFAULT_TIMEZONE` — `Asia/Kolkata`
-3. Start the development server on port `3000`:
-   ```bash
-   npm run dev
-   ```
-
-## Supabase Setup & Migrations
-
-Run the version-controlled SQL migrations in order via the Supabase SQL Editor or Supabase CLI:
-
-1. `supabase/migrations/001_initial_schema.sql` — Tables (`profiles`, `courses`, `course_memberships`, `assignments`, `submissions`, `submission_versions` with immutability trigger, `review_decisions`, `review_drafts`, `similarity_reports`) and `finalize_submission_version` RPC.
-2. `supabase/migrations/002_rls_and_storage.sql` — Enables RLS on all tables, creates the private `lab-submissions` storage bucket with folder policies, and enables Realtime on `review_drafts` and `similarity_reports`.
-3. `supabase/migrations/003_admin_role_provisioning.sql` — Service-role-only `admin_provision_course_member` function (revoked from `public`, `anon`, and `authenticated`).
-4. `supabase/migrations/004_review_grades.sql` — Optional `grade` column on `review_decisions`.
-5. `supabase/migrations/005_rls_and_rpc_fixes.sql` — Reviewer `UPDATE` policy on `submissions`, `DELETE` policy on `review_drafts`, and `finalize_submission_version` caller/course membership guards.
-6. `supabase/migrations/006_schema_grants.sql` — Least-privilege schema and table grants for `authenticated` and `service_role`.
-7. `supabase/migrations/007_fix_receipt_gen.sql` — Schema-independent receipt generation in `finalize_submission_version`.
-8. `supabase/migrations/008_reviewer_profile_visibility.sql` — Security-definer helper allowing enrolled students to read assigned course reviewer display names on published decisions.
-9. `supabase/seed.sql` — Seeds `CS-304 · Modern Web Development` and initial assignments.
-
-### Auth URL Configuration
-
-In **Supabase Dashboard -> Authentication -> URL Configuration**, set:
-- **Site URL**: `https://review-desk-neon.vercel.app`
-- **Redirect URLs**:
-  - `https://review-desk-neon.vercel.app`
-  - `https://review-desk-neon.vercel.app/**`
-  - `https://review-desk-neon.vercel.app/auth/callback`
-  - `http://localhost:3000/**`
-
-### Provisioning Test Reviewer & Students (Trusted Admin Path)
-
-Real reviewer roles are provisioned only via the server-side service role:
-
-```bash
-SUPABASE_URL="https://<project-ref>.supabase.co" \
-SUPABASE_SERVICE_ROLE_KEY="<service-role-key>" \
-SEED_USER_PASSWORD="<strong-test-password>" \
-npx tsx scripts/provision-supabase-users.ts
-```
-
-## Verification & Checks
-
-- **Type check**:
-  ```bash
-  npm run lint
-  ```
-- **Unit tests**:
-  ```bash
-  npm test
-  ```
-- **Production build**:
-  ```bash
-  npm run build
-  ```
-
-## Deployment (Vercel)
-
-1. Connect the repository to Vercel (`vercel.json` builds `dist/` via `npm run build` and routes `/api/*` to `api/index.ts`).
-2. Configure environment variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `APP_URL`, `DEFAULT_TIMEZONE`).
-3. For standalone Node hosting, run `npm run build` followed by `npm start` (`tsx server.ts`).
+![Review Desk 390 px mobile student view displaying capsule navigation, server-confirmed Version 2 receipt, and immutable submission history](docs/images/mobile-student-receipt.png)
 
 ---
 
-*Made with love By soma roy*
+## What Review Desk Solves
+
+University lab courses often scatter coursework PDFs, ZIP code bundles, revision requests, and grading notes across messaging threads, email attachments, and shared folders — leaving students uncertain whether an upload went through and leaving reviewers without clean side-by-side revision context. Review Desk replaces that friction with one structured revision workspace: every student upload generates a server-confirmed `RD-XXXXXXXX-VN` receipt tied to an immutable archive version, and every reviewer decision stays paired with the exact version reviewed.
+
+## Use Cases
+
+- **Students**: Inspect assignment deadlines and late policies, submit `.pdf` or `.zip` lab bundles with server-verified receipts, read inline revision requests, upload Version 2+ revisions without overwriting older attempts, and download historical artifacts on desktop or mobile (including offline shell recovery).
+- **Reviewers / Teaching Staff**: Triage submissions from a filterable Review Queue, preview PDFs or inspect source files inside ZIP bundles, review token-normalized similarity scores (`cosine` overlap against peers and reference snippets), co-draft private notes, publish revision requests or grades, and export spreadsheet-safe CSV reports.
+
+## Implemented Features
+
+- **Immutable Versioned Submissions & Receipts**: Atomic PostgreSQL sequencing (`finalize_submission_version`), SHA-256 artifact hashes, server UTC timestamps rendered explicitly in course timezone (`Asia/Kolkata` / IST), and idempotency keys preventing duplicate submissions on retry.
+- **Reviewer Queue, CSV Reports & Live Co-Drafting**: Filterable course queue, RFC 4180 CSV export with formula-injection neutralization, private reviewer drafts (`review_drafts`), and real-time collaborative presence (WebSocket locally, Supabase Realtime in production).
+- **Similarity & Archive Inspection**: Deterministic comment/whitespace-normalized code extraction across ZIP bundles, Zip-Slip path traversal blocking, and ZIP bomb size/entry caps (`MAX_ZIP_ENTRIES = 200`, `20 MB` total uncompressed limit).
+- **Hardened Authentication & Row-Level Security**: Backend-for-Frontend (`HttpOnly`, `SameSite=Lax`, `Secure`) cookie auth (`/api/auth/*`), distributed atomic PostgreSQL rate limiting (`public.check_rate_limit`), private Supabase Storage (`lab-submissions`), and short-lived signed download URLs.
+- **PWA & Capsule Navigation**: Responsive 390 px mobile capsule navigation, installable PWA manifest and icons, strict `NetworkOnly` service-worker rules preventing caching of API responses or signed storage URLs, and offline fallback page.
+
+## Tech Stack
+
+- **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Radix UI, Lucide Icons, Motion, `vite-plugin-pwa` (Workbox)
+- **Backend & Real-Time**: Express (Node.js & Vercel Serverless `/api/index`), `ws` (local collaborative rooms), `fflate`
+- **Database, Auth & Storage**: Supabase Auth, Supabase PostgreSQL with Row Level Security (RLS), Supabase Realtime, Supabase Private Object Storage
+- **Security & Testing**: Node built-in test runner via `tsx --test` (`26` automated tests), distributed PostgreSQL rate limiter, immutable `security_audit_logs`, GitHub Actions security CI
+
+## Demo Mode vs. Live Supabase Mode
+
+- **Explore Demo (Public Sandbox)**: Clicking **Explore demo** on the landing page launches a self-contained in-memory workspace populated with fictional CS-304 coursework records so first-time visitors and reviewers can test switching between student (`Aarav Sharma`, `Diya Sen`) and reviewer (`Prof. Ananya Mehta`, `Dr. Kabir Rao`) views without an account. Demo state stays completely isolated from live Supabase tables and can be disabled strictly in production by setting `DISABLE_PUBLIC_DEMO="true"`.
+- **Live Supabase Mode**: Signing in with **Sign in with Supabase** authenticates real user accounts through `/api/auth/login` (`HttpOnly` cookies + Supabase Auth), enforces PostgreSQL RLS policies and distributed rate limits, and stores uploaded lab files in the private `lab-submissions` bucket.
+
+## Local Setup
+
+### 1. Install Dependencies
+
+```bash
+npm install
+```
+
+### 2. Configure Environment (Optional for Demo, Required for Live Mode)
+
+Copy `.env.example` to `.env` to connect your Supabase backend (leave Supabase variables unset to launch directly in Demo mode):
+
+```bash
+cp .env.example .env
+```
+
+Required variables for live Supabase mode:
+
+- `VITE_SUPABASE_URL` & `SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY` & `SUPABASE_ANON_KEY`
+- `SUPABASE_SERVICE_ROLE_KEY` (server-side only — never prefix with `VITE_`)
+- `APP_URL` (e.g., `http://localhost:3000` locally or production origin on Vercel)
+- `DEFAULT_TIMEZONE` (`Asia/Kolkata`)
+
+### 3. Run Locally & Verify
+
+```bash
+npm run dev       # Starts Express API + Vite dev server + WebSocket rooms on port 3000
+npm run lint      # TypeScript type-check (tsc --noEmit)
+npm test          # Runs 26 unit and security regression tests
+npm run build     # Builds production PWA assets into dist/
+```
+
+## Supabase Setup
+
+1. Create a Supabase project and execute the SQL migrations in order (`supabase/migrations/`):
+   - `001_initial_schema.sql` through `009_security_audit_and_rate_limits.sql`
+   - Optionally load sample course metadata from `supabase/seed.sql`.
+2. Ensure Storage bucket `lab-submissions` exists and remains **private** (`Public bucket: off`).
+3. Under **Authentication -> Providers -> Email**, keep Email sign-in enabled.
+4. Under **Authentication -> URL Configuration**, set **Site URL** to your production domain (e.g., `https://review-desk-neon.vercel.app`) and allow `/auth/callback` redirect URLs (`http://localhost:3000/**` and `https://<your-domain>/auth/callback`).
+5. Provision users and roles safely server-side using `scripts/provision-supabase-users.ts` or `service_role` calls to `public.admin_provision_course_member`.
+
+## Security Documentation
+
+Full threat modeling, RLS matrices, distributed rate-limit policies, API controls, and audit evidence are documented directly in the repository:
+
+- [Security Policy](SECURITY.md)
+- [Security Audit Report](SECURITY_AUDIT_REPORT.md)
+- [Threat Model](THREAT_MODEL.md)
+- [API Security Reference](API_SECURITY.md)
+- [Rate Limit Policy](RATE_LIMIT_POLICY.md)
+- [RLS Policy & Privilege Matrix](RLS_POLICY_MATRIX.md)
+- [Deployment & Pipeline Security](DEPLOYMENT_SECURITY.md)
+- [Security Test Results](SECURITY_TEST_RESULTS.md)
+
+## Vercel Deployment
+
+The repository ships with [vercel.json](vercel.json) and [api/index.ts](api/index.ts) preconfigured for zero-config Express + Vite deployment:
+
+1. Connect the repository in Vercel (`Build Command: npm run build`, `Output Directory: dist`).
+2. Add the environment variables from `.env.example` under **Project Settings -> Environment Variables** (`SUPABASE_SERVICE_ROLE_KEY` scoped as sensitive server-side secret).
+3. Deploy to Production and verify `Site URL` and Redirect URLs in Supabase match the assigned `https://` production URL.
