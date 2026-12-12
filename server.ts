@@ -3,8 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createApiApp } from './src/server/app';
-import { isSupabaseConfigured } from './src/server/supabaseServer';
+import { createApiApp } from './src/server/app.js';
+import { isSupabaseConfigured } from './src/server/supabaseServer.js';
 import type { CollaboratorPresence } from './src/types/reviewDesk';
 
 const PORT = Number(process.env.PORT) || 3000;

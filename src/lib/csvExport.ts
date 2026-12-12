@@ -1,4 +1,4 @@
-import { DEFAULT_TIMEZONE, formatDateTimeWithZone } from './submissionRules';
+import { DEFAULT_TIMEZONE, formatDateTimeWithZone } from './submissionRules.js';
 import type { SubmissionRecord } from '../types/reviewDesk';
 
 export const MAX_GRADE_LENGTH = 32;

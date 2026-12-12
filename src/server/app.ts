@@ -2,31 +2,31 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
-import { DemoStore } from './demoStore';
+import { DemoStore } from './demoStore.js';
 import {
   createRequestScopedSupabaseClient,
   createServiceRoleSupabaseClient,
   isSupabaseConfigured,
-} from './supabaseServer';
+} from './supabaseServer.js';
 import {
   analyzeSubmissionSimilarity,
   extractTextFromPdfBuffer,
   inspectAndExtractZip,
   type ComparisonCorpusEntry,
   type TextDocumentChunk,
-} from '../lib/similarity';
+} from '../lib/similarity.js';
 import {
   buildInstructorCsvReport,
   buildInstructorCsvRows,
   normalizeGradeInput,
-} from '../lib/csvExport';
+} from '../lib/csvExport.js';
 import {
   evaluateDeadline,
   sanitizeFilename,
   validateAssignmentPayload,
   validateReviewDecision,
   validateSubmissionFile,
-} from '../lib/submissionRules';
+} from '../lib/submissionRules.js';
 import type {
   AcceptedFileType,
   LatePolicy,

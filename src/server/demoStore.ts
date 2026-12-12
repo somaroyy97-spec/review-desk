@@ -9,12 +9,12 @@ import {
   inspectAndExtractZip,
   type ComparisonCorpusEntry,
   type TextDocumentChunk,
-} from '../lib/similarity';
+} from '../lib/similarity.js';
 import {
   buildInstructorCsvReport,
   buildInstructorCsvRows,
   normalizeGradeInput,
-} from '../lib/csvExport';
+} from '../lib/csvExport.js';
 import {
   allocateNextVersionNumber,
   canUserAccessSubmission,
@@ -26,7 +26,7 @@ import {
   validateAssignmentPayload,
   validateReviewDecision,
   validateSubmissionFile,
-} from '../lib/submissionRules';
+} from '../lib/submissionRules.js';
 import type {
   AcceptedFileType,
   Assignment,
